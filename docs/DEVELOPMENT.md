@@ -231,6 +231,9 @@ await env.AI.run(model, {
 2. 存 `{ id, blob, width, height, bytes, createdAt }`，消息里只留 `{ id, width, height, bytes }`。
 3. 显示时按 id 取 blob 并缓存 object URL（`urlCache`），避免重复解码。
 4. 删除会话时按 id 删；页面加载时 `pruneImages()` 清掉没有任何消息引用的孤儿。
+5. 「复制」把 blob 转成 PNG 后写进剪贴板。字节直接从 IndexedDB 的 `imageRecord()` 取，
+   **不要 `fetch()` 那个 object URL**——见下面 CSP 那条。转换放在传给 `ClipboardItem`
+   的 Promise 里完成，`write()` 才不会被挤出用户激活窗口。
 
 这样做的原因：一张 1024×1024 PNG 有几百 KB，若内联进 `Conversation`，每次保存会话都要重写几 MB，很快会撞上 IndexedDB 的写入限制。
 
@@ -243,6 +246,9 @@ await env.AI.run(model, {
 - **背景图与生成的图片**：仅存于浏览器 IndexedDB（背景图压到最长边 1920px，生成的图片转 WebP 压到 1536px），不上传服务端。
 - **图像尺寸由服务端决定**：客户端只能选比例 id，像素由 `clampSize()` 按模型能力收敛，避免用超大尺寸刷额度。
 - **CSP**：`web/public/_headers` 里给出基础策略，静态资源由 Workers 直接托管。
+  `img-src` 必须含 `blob:`（生成的图片用 object URL 显示），`connect-src` 只有 `'self'`，
+  所以**前端不能 `fetch()` object URL**（会被 `connect-src` 拦掉，且只在套了 `_headers`
+  的环境里才复现，Vite 开发时看不出来）。需要图片字节时从 IndexedDB 取，不要绕网络。
 
 ## 加一个新的提供商
 

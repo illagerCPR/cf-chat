@@ -28,6 +28,7 @@ import {
 import {
   deleteImages,
   downloadImage,
+  imageRecord,
   imageUrl,
   pruneImages,
   saveImage,
@@ -89,8 +90,8 @@ interface Elements {
   newChat: HTMLButtonElement;
   conversationList: HTMLElement;
   openSettings: HTMLButtonElement;
-  modelChipChat: HTMLButtonElement;
-  modelChipImage: HTMLButtonElement;
+  modelChipChat: HTMLElement;
+  modelChipImage: HTMLElement;
   chatTitle: HTMLElement;
   status: HTMLElement;
   messages: HTMLElement;
@@ -356,11 +357,12 @@ export class App {
 
       const copy = textButton("复制");
       copy.addEventListener("click", () => {
-        void this.copyImage(image.id).then((ok) => {
-          copy.textContent = ok ? "已复制" : "复制失败";
+        void this.copyImage(image.id).then((result) => {
+          copy.textContent =
+            result === "ok" ? "已复制" : result === "unsupported" ? "浏览器不支持" : "复制失败";
           window.setTimeout(() => {
             copy.textContent = "复制";
-          }, 1200);
+          }, 1600);
         });
       });
 
@@ -382,19 +384,44 @@ export class App {
     return gallery;
   }
 
-  private async copyImage(id: string): Promise<boolean> {
-    try {
-      if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return false;
-      const url = await imageUrl(id);
-      if (!url) return false;
-      const blob = await (await fetch(url)).blob();
+  /**
+   * Puts one stored image on the clipboard as PNG.
+   *
+   * The bytes are read straight from IndexedDB instead of fetching the object
+   * URL: the page's CSP sets `connect-src 'self'`, which refuses `fetch()` of a
+   * `blob:` URL and made every copy fail with no visible reason.
+   *
+   * The blob is resolved inside a promise handed to ClipboardItem rather than
+   * being awaited first, so `write()` still runs inside the click's user
+   * activation window even when encoding a large image takes a while.
+   */
+  private async copyImage(id: string): Promise<"ok" | "unsupported" | "failed"> {
+    // Distinguishing this from a plain failure matters: on a browser without
+    // async image clipboard support the user should reach for 下载 instead of
+    // retrying.
+    if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+      return "unsupported";
+    }
+
+    const png = (async (): Promise<Blob> => {
+      const record = await imageRecord(id);
+      if (!record?.blob) throw new Error("image_missing");
       // Only PNG is universally accepted by the async clipboard API.
-      const png = blob.type === "image/png" ? blob : await this.toPng(blob);
-      if (!png) return false;
+      if (record.blob.type === "image/png") return record.blob;
+      const converted = await this.toPng(record.blob);
+      if (!converted) throw new Error("convert_failed");
+      return converted;
+    })();
+    // Both the clipboard write and this handler observe `png`; without one of
+    // them a failed conversion would surface as an unhandled rejection.
+    void png.catch(() => {});
+
+    try {
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-      return true;
-    } catch {
-      return false;
+      return "ok";
+    } catch (error) {
+      console.warn("[cf-chat] 复制图片失败", error);
+      return "failed";
     }
   }
 
@@ -558,18 +585,18 @@ export class App {
     this.els.chatTitle.textContent = conversation?.title ?? "新对话";
     this.updateUsageSummary();
 
-    // Both models stay on screen. Showing only the active one made switching to
-    // 画图 look like the text model had been replaced rather than set aside.
-    this.setChip(this.els.modelChipChat, this.chatModelLabel(), this.mode === "chat");
-    this.setChip(this.els.modelChipImage, this.imageModelLabel(), this.mode === "image");
+    // Both models stay on screen, as plain readouts. Switching lives on the
+    // mode switch above the composer; a second, clickable copy down here just
+    // looked like a toggle that did not need to exist.
+    this.setModelLine(this.els.modelChipChat, this.chatModelLabel());
+    this.setModelLine(this.els.modelChipImage, this.imageModelLabel());
   }
 
-  private setChip(chip: HTMLButtonElement, label: string, active: boolean): void {
-    const name = chip.querySelector<HTMLElement>(".chip-name");
+  private setModelLine(line: HTMLElement, label: string): void {
+    const name = line.querySelector<HTMLElement>(".chip-name");
     if (name) name.textContent = label;
-    chip.classList.toggle("active", active);
-    const kind = chip.querySelector<HTMLElement>(".chip-kind")?.textContent ?? "";
-    chip.title = `${kind}模型：${label} · 点击切换到${kind === "图像" ? "画图" : "对话"}`;
+    const kind = line.querySelector<HTMLElement>(".chip-kind")?.textContent ?? "";
+    line.title = `${kind}模型：${label}`;
   }
 
   private chatModelLabel(): string {
@@ -644,8 +671,8 @@ export class App {
       this.els.imageHint.textContent = "";
     }
 
-    // Runs on both branches: the chips highlight whichever mode is active, so
-    // returning early here would leave the wrong one lit after switching back.
+    // Runs on both branches so the sidebar readout stays in step with the mode
+    // and with settings changed while the panel was open.
     this.updateChrome();
   }
 
@@ -1407,11 +1434,6 @@ export class App {
 
     this.els.modeChat.addEventListener("click", () => this.setMode("chat"));
     this.els.modeImage.addEventListener("click", () => this.setMode("image"));
-
-    // The chips double as mode switches, so the model you are looking at is the
-    // one the next message will use.
-    this.els.modelChipChat.addEventListener("click", () => this.setMode("chat"));
-    this.els.modelChipImage.addEventListener("click", () => this.setMode("image"));
 
     this.els.imageRatio.replaceChildren(
       ...IMAGE_RATIOS.map((ratio) => {
