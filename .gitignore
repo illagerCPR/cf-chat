@@ -7,3 +7,5 @@ dist/
 
 # External memory bank, not part of this project
 .dsh-meow/
+wrangler.mock.jsonc
+.playwright-cli/
